@@ -1,0 +1,148 @@
+name: Recover Studio v3.2.0
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: streamplay-auto-beta-release
+  cancel-in-progress: false
+
+jobs:
+  detect:
+    runs-on: ubuntu-latest
+    outputs:
+      changed: ${{ steps.version.outputs.changed }}
+      source_sha: ${{ steps.version.outputs.source_sha }}
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - name: Check out private beta source
+        uses: actions/checkout@v4
+        with:
+          repository: 1363306384/streamplay-studio-front
+          ref: 787808088ba9b50a4de94ba6033230298c3bbe40
+          token: ${{ secrets.STUDIO_SOURCE_READ_TOKEN }}
+          persist-credentials: false
+
+      - name: Find new source commit and release version
+        id: version
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          source_sha="$(git rev-parse HEAD)"
+          echo "source_sha=$source_sha" >> "$GITHUB_OUTPUT"
+          source_version="$(node -p 'require("./package.json").version')"
+          if gh release view v3.2.0 --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo 'changed=false' >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if release_json="$(gh release view --repo "$GITHUB_REPOSITORY" --json tagName,body 2>/dev/null)"; then
+            previous_sha="$(node -e 'const d=JSON.parse(process.argv[1]); console.log(d.body.match(/Source commit: ([a-f0-9]{40})/)?.[1] ?? "")' "$release_json")"
+            if [[ "$source_sha" == "$previous_sha" ]]; then
+              echo 'changed=false' >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+            latest_version="$(node -e 'console.log(JSON.parse(process.argv[1]).tagName.replace(/^v/, ""))' "$release_json")"
+            next_version="$(node -e '
+              const parse = (v) => { if (!/^\d+\.\d+\.\d+$/.test(v)) throw new Error(`Unsupported version: ${v}`); return v.split(".").map(Number); };
+              const source = parse(process.argv[1]); const latest = parse(process.argv[2]);
+              const newer = source.findIndex((part, i) => part !== latest[i]);
+              console.log(newer >= 0 && source[newer] > latest[newer] ? source.join(".") : `${latest[0]}.${latest[1]}.${latest[2] + 1}`);
+            ' "$source_version" "$latest_version")"
+          else
+            next_version="$source_version"
+          fi
+          test "$next_version" = "3.2.0"
+          echo "version=$next_version" >> "$GITHUB_OUTPUT"
+          echo 'changed=true' >> "$GITHUB_OUTPUT"
+
+  macos:
+    needs: detect
+    if: needs.detect.outputs.changed == 'true'
+    runs-on: macos-15-intel
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with:
+          repository: 1363306384/streamplay-studio-front
+          ref: ${{ needs.detect.outputs.source_sha }}
+          token: ${{ secrets.STUDIO_SOURCE_READ_TOKEN }}
+          path: studio-src
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: studio-src/package-lock.json
+      - name: Prepare release configuration
+        env:
+          STUDIO_RELEASE_VERSION: ${{ needs.detect.outputs.version }}
+        run: node scripts/prepare-studio-build.mjs
+      - name: Install dependencies and build unsigned DMG
+        working-directory: studio-src
+        run: npm ci && npm run desktop:dist:mac:local -- --publish never
+      - name: Verify DMG
+        env:
+          STUDIO_RELEASE_VERSION: ${{ needs.detect.outputs.version }}
+        run: |
+          set -euo pipefail
+          dmg="studio-src/dist-electron/Streamplay Studio-${STUDIO_RELEASE_VERSION}-Apple-Silicon.dmg"
+          test -s "$dmg"
+          file "studio-src/dist-electron/mac-arm64/Streamplay Studio.app/Contents/MacOS/Streamplay Studio" | grep arm64
+          hdiutil verify "$dmg"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: macos-release
+          path: studio-src/dist-electron/*.dmg
+          if-no-files-found: error
+
+  publish:
+    needs: [detect, macos]
+    if: needs.detect.outputs.changed == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: windows-release
+          path: release/windows
+          github-token: ${{ github.token }}
+          run-id: 48148937050
+      - uses: actions/download-artifact@v4
+        with:
+          name: macos-release
+          path: release/macos
+      - name: Publish verified installers
+        env:
+          GH_TOKEN: ${{ github.token }}
+          STUDIO_RELEASE_VERSION: ${{ needs.detect.outputs.version }}
+          STUDIO_SOURCE_SHA: ${{ needs.detect.outputs.source_sha }}
+        run: |
+          set -euo pipefail
+          tag="v${STUDIO_RELEASE_VERSION}"
+          test -s 'release/windows/latest.yml'
+          test -s "release/windows/Streamplay-Studio-Setup-${STUDIO_RELEASE_VERSION}-x64.exe"
+          test -s "release/macos/Streamplay Studio-${STUDIO_RELEASE_VERSION}-Apple-Silicon.dmg"
+          if gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "Release $tag already exists; refusing to replace it." >&2
+            exit 1
+          fi
+          shopt -s nullglob
+          assets=(release/windows/*.exe release/windows/latest.yml release/windows/*.blockmap release/macos/*.dmg)
+          gh release create "$tag" "${assets[@]}" \
+            --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
+            --title "Streamplay Studio $tag" \
+            --notes "Source commit: ${STUDIO_SOURCE_SHA}
+
+          Windows x64: automatic download, then Restart And Install.
+          macOS Apple Silicon: unsigned DMG for manual download and installation."
+      - name: Notify Lark after release
+        env:
+          LARK_WEBHOOK_URL: ${{ secrets.LARK_WEBHOOK_URL }}
+          LARK_SIGNING_SECRET: ${{ secrets.LARK_SIGNING_SECRET }}
+          STUDIO_TAG: v${{ needs.detect.outputs.version }}
+          STUDIO_PLATFORMS: Windows x64、macOS Apple Silicon
+        run: python3 scripts/notify-lark-release.py
